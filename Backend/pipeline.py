@@ -89,6 +89,14 @@ model_loading: bool = False
 model_load_lock = threading.Lock()
 
 
+class PipelineNotReadyError(RuntimeError):
+    """Raised when no model is loaded or a model is currently loading."""
+
+
+class PipelineBusyError(RuntimeError):
+    """Raised when the GPU lock is held by another inference or model switch."""
+
+
 # ==============================================================================
 # VRAM & HARDWARE MONITORING FUNCTIONS
 # ==============================================================================
@@ -290,9 +298,18 @@ def switch_model_pipeline(requested_key: str) -> Dict[str, Any]:
         }
 
     if model_loading or not model_load_lock.acquire(blocking=False):
-        raise RuntimeError("Proses switch model lain sedang berjalan. Tunggu hingga selesai.")
+        raise PipelineBusyError("Proses switch model lain atau inferensi sedang berjalan. Tunggu hingga selesai.")
 
     try:
+        if key == current_model_key and pipe is not None:
+            return {
+                "success": True,
+                "message": f"Model '{model_info['name']}' sudah aktif, tidak perlu reload.",
+                "model_key": key,
+                "model_id": model_info["id"],
+                "was_reloaded": False,
+            }
+
         t0 = time.time()
         success = _load_pipeline(key)
         if not success:
@@ -325,14 +342,18 @@ def run_inference(
     seed: Optional[int] = None,
 ) -> Tuple[Image.Image, Dict[str, Any]]:
     """
-    Menjalankan proses inferensi Stable Diffusion pada GPU/CPU.
+    Menjalankan proses inferensi Stable Diffusion pada GPU/CPU secara thread-safe.
     Mengembalikan tuple: (PIL.Image, metadata_dict).
     Konversi gambar ke Base64 ditangani oleh Backend/server.py.
     """
+    cleaned_prompt = prompt.strip() if isinstance(prompt, str) else ""
+    if not cleaned_prompt:
+        raise ValueError("Prompt tidak boleh kosong atau hanya berisi spasi.")
+
+    if model_loading:
+        raise PipelineNotReadyError("Model sedang dalam proses loading. Tunggu beberapa saat lalu coba lagi.")
     if pipe is None:
-        if model_loading:
-            raise RuntimeError("Model sedang dalam proses loading. Tunggu beberapa saat lalu coba lagi.")
-        raise RuntimeError("Tidak ada model aktif. Muat model terlebih dahulu.")
+        raise PipelineNotReadyError("Tidak ada model aktif. Gunakan POST /api/switch-model untuk memuat model.")
 
     # Validasi dimensi kelipatan 8
     if width % 8 != 0 or height % 8 != 0:
@@ -347,17 +368,25 @@ def run_inference(
             f"Kurangi ukuran gambar untuk menghindari CUDA OOM pada VRAM 4GB."
         )
 
+    if not model_load_lock.acquire(blocking=False):
+        raise PipelineBusyError("GPU sedang sibuk memproses permintaan lain atau switch model. Coba lagi sesaat.")
+
     t0 = time.time()
     device_str = "cuda" if torch.cuda.is_available() else "cpu"
 
     try:
+        if model_loading:
+            raise PipelineNotReadyError("Model sedang dalam proses loading. Tunggu beberapa saat lalu coba lagi.")
+        if pipe is None:
+            raise PipelineNotReadyError("Tidak ada model aktif. Gunakan POST /api/switch-model untuk memuat model.")
+
         generator = None
         if seed is not None and seed >= 0:
             generator = torch.Generator(device_str).manual_seed(seed)
 
         with torch.inference_mode():
             result = pipe(
-                prompt=prompt,
+                prompt=cleaned_prompt,
                 negative_prompt=negative_prompt if negative_prompt else None,
                 num_inference_steps=steps,
                 guidance_scale=cfg_scale,
@@ -388,3 +417,5 @@ def run_inference(
         raise MemoryError(
             "CUDA Out of Memory! Kurangi resolusi gambar (misal 512x512) atau jumlah steps."
         ) from oom_err
+    finally:
+        model_load_lock.release()

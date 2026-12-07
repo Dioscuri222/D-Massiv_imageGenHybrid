@@ -140,16 +140,6 @@ document.addEventListener("DOMContentLoaded", () => {
             return;
         }
 
-        if (apiKey !== "HybridCloud") {
-            isConnected = false;
-            verifiedApiKey = "";
-            lockStep2();
-            statusBox.className = "status-box status-error";
-            statusMessage.textContent = "401 Unauthorized: Custom API Key salah! Gunakan password yang benar.";
-            apiKeyInput.focus();
-            return;
-        }
-
         // Set Loading UI
         btnVerifyKey.classList.add("btn-loading");
         btnVerifyKey.disabled = true;
@@ -329,6 +319,8 @@ document.addEventListener("DOMContentLoaded", () => {
         };
 
         const startTime = Date.now();
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 120000);
 
         try {
             const response = await fetch(`${verifiedTunnelUrl}/api/generate`, {
@@ -338,7 +330,8 @@ document.addEventListener("DOMContentLoaded", () => {
                     "X-API-Key": verifiedApiKey,
                     "ngrok-skip-browser-warning": "true"
                 },
-                body: JSON.stringify(payload)
+                body: JSON.stringify(payload),
+                signal: controller.signal
             });
 
             const totalClientSeconds = ((Date.now() - startTime) / 1000).toFixed(2);
@@ -346,7 +339,7 @@ document.addEventListener("DOMContentLoaded", () => {
             if (response.ok) {
                 const data = await response.json();
                 const imgB64 = data.image_base64;
-                const latency = data.latency_seconds || totalClientSeconds;
+                const latency = data.latency_seconds ?? totalClientSeconds;
                 const device = data.device || "GPU";
 
                 if (imgB64) {
@@ -369,6 +362,9 @@ document.addEventListener("DOMContentLoaded", () => {
                 alert("401 Unauthorized: API Key ditolak saat pembuatan gambar!");
                 metricStatus.textContent = "401 Unauthorized";
                 metricStatus.className   = "metric-val status-badge-idle";
+            } else if (response.status === 409) {
+                alert("409 Conflict: GPU lokal sedang sibuk memproses permintaan lain atau mengganti model. Coba beberapa saat lagi.");
+                metricStatus.textContent = "GPU Busy";
             } else if (response.status === 503) {
                 alert("503 Service Unavailable: Model di server lokal masih loading. Coba beberapa saat lagi.");
                 metricStatus.textContent = "Model Loading...";
@@ -385,10 +381,16 @@ document.addEventListener("DOMContentLoaded", () => {
             }
 
         } catch (err) {
-            alert(`Network / Generation Error: ${err.message}`);
-            metricStatus.textContent = "Failed";
+            if (err.name === "AbortError") {
+                alert("Generation Timeout: Server GPU lokal tidak merespon dalam 120 detik.");
+                metricStatus.textContent = "Timeout (120s)";
+            } else {
+                alert(`Network / Generation Error: ${err.message}`);
+                metricStatus.textContent = "Failed";
+            }
             metricTime.textContent   = "-";
         } finally {
+            clearTimeout(timeoutId);
             btnGenerate.classList.remove("btn-loading");
             btnGenerate.disabled = false;
         }

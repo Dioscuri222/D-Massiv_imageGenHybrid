@@ -8,8 +8,10 @@ import sys
 import time
 import base64
 import secrets
+import traceback
+from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any
 
 # Set utf-8 encoding for Windows console compatibility
 if hasattr(sys.stdout, "reconfigure"):
@@ -20,19 +22,36 @@ BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
-from fastapi import FastAPI, HTTPException, Security, Header, Request, status
+from fastapi import FastAPI, HTTPException, Security, Header, status
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
-import torch
+from pydantic import BaseModel, Field, field_validator
 import pipeline
 
 # ==============================================================================
 # ENVIRONMENT & SERVER CONFIGURATION (NETWORK ENGINEER)
 # ==============================================================================
-DEFAULT_API_KEY = os.getenv("LOCAL_API_KEY", "HybridCloud")
+_env_api_key = os.getenv("LOCAL_API_KEY", "").strip()
+DEFAULT_API_KEY = _env_api_key or f"sk-local-{secrets.token_urlsafe(24)}"
+MAX_API_KEYS = int(os.getenv("MAX_API_KEYS", 20))
 PORT = int(os.getenv("PORT", 8000))
+ENABLE_DOCS = os.getenv("ENABLE_DOCS", "false").strip().lower() in ("1", "true", "yes")
 startup_time = time.time()
+
+_default_origins = (
+    "http://localhost:3000,http://localhost:5500,http://localhost:7860,"
+    "http://localhost:8000,http://127.0.0.1:3000,http://127.0.0.1:5500,"
+    "http://127.0.0.1:7860,http://127.0.0.1:8000"
+)
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("ALLOWED_ORIGINS", _default_origins).split(",")
+    if origin.strip() and origin.strip() != "*"
+]
+ALLOWED_ORIGIN_REGEX = os.getenv(
+    "ALLOWED_ORIGIN_REGEX",
+    r"^https://[a-zA-Z0-9-]+\.hf\.space$"
+)
 
 # Registered API Keys store
 VALID_API_KEYS: Dict[str, Dict[str, Any]] = {
@@ -42,19 +61,44 @@ VALID_API_KEYS: Dict[str, Dict[str, Any]] = {
     }
 }
 
+
+# ==============================================================================
+# STARTUP LIFESPAN (BACKEND ENGINEER)
+# ==============================================================================
+def load_initial_pipeline() -> None:
+    """Load model default saat server pertama kali start."""
+    print("🚀 Initializing Local Inference Engine v2.0...")
+    print(f"🔑 Active API Key: {DEFAULT_API_KEY}")
+    success = pipeline.init_default_model()
+    if not success:
+        print("⚠️ Initial model load failed. Server is running but generation is unavailable.")
+        print("   Use POST /api/switch-model to try loading a different model.")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    load_initial_pipeline()
+    yield
+
+
 app = FastAPI(
     title="D-Massiv ImageGen Hybrid API",
     description="Backend inferensi lokal berbasis GPU untuk WebUI Hugging Face Spaces — mendukung hot-swap model",
-    version="2.0.0"
+    version="2.0.0",
+    docs_url="/docs" if ENABLE_DOCS else None,
+    redoc_url="/redoc" if ENABLE_DOCS else None,
+    openapi_url="/openapi.json" if ENABLE_DOCS else None,
+    lifespan=lifespan,
 )
 
-# Izinkan akses dari Frontend di Hugging Face
+# Izinkan akses terbatas dari Frontend Hugging Face Spaces & localhost (tanpa credentials wildcard)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=ALLOWED_ORIGIN_REGEX,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-API-Key", "Authorization", "ngrok-skip-browser-warning"],
 )
 
 
@@ -65,14 +109,18 @@ def verify_api_key(
     x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     authorization: Optional[str] = Header(None)
 ) -> str:
-    """Verifikasi Custom API Key dari Header X-API-Key atau Authorization Bearer"""
+    """Verifikasi Custom API Key dari Header X-API-Key atau Authorization Bearer (constant-time)."""
     token = x_api_key
     if not token and authorization:
         parts = authorization.split()
         if len(parts) == 2 and parts[0].lower() == "bearer":
             token = parts[1]
 
-    if not token or token not in VALID_API_KEYS:
+    is_valid = bool(token) and any(
+        secrets.compare_digest(token, registered_key)
+        for registered_key in list(VALID_API_KEYS.keys())
+    )
+    if not is_valid:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="401 Unauthorized: Invalid or missing API Key"
@@ -84,41 +132,29 @@ def verify_api_key(
 # REQUEST / RESPONSE MODELS (NETWORK & BACKEND ENGINEER)
 # ==============================================================================
 class ApiKeyRequest(BaseModel):
-    device_name: str = "remote-client"
+    device_name: str = Field("remote-client", min_length=1, max_length=64)
 
 
 class GenerationRequest(BaseModel):
-    prompt: str = Field(..., description="Prompt teks untuk pembuatan gambar")
-    negative_prompt: str = Field("", description="Teks negatif prompt")
+    prompt: str = Field(..., min_length=1, max_length=2000, description="Prompt teks untuk pembuatan gambar")
+    negative_prompt: str = Field("", max_length=1000, description="Teks negatif prompt")
     steps: int = Field(20, ge=1, le=50, description="Jumlah langkah inferensi")
     cfg_scale: float = Field(7.0, ge=1.0, le=20.0, description="Guidance scale")
     width: int = Field(512, ge=256, le=1024, description="Lebar gambar")
     height: int = Field(512, ge=256, le=1024, description="Tinggi gambar")
     seed: Optional[int] = Field(None, description="Random seed untuk reproduksibilitas")
 
+    @field_validator("prompt")
+    @classmethod
+    def prompt_must_not_be_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Prompt tidak boleh kosong atau hanya berisi spasi.")
+        return cleaned
+
 
 class SwitchModelRequest(BaseModel):
-    model_key: str = Field(..., description="Key model dari registry (misal: 'sd-1.5', 'dreamshaper-8')")
-
-
-# ==============================================================================
-# STARTUP EVENT (BACKEND ENGINEER)
-# ==============================================================================
-@app.on_event("startup")
-def load_initial_pipeline():
-    """Load model default saat server pertama kali start."""
-    print("🚀 Initializing Local Inference Engine v2.0...")
-    print(f"🔑 Default API Key: {DEFAULT_API_KEY}")
-    print(f"📁 Model cache directory: {pipeline.CACHE_DIR}")
-    print(f"📋 Registered models: {len(pipeline.MODEL_REGISTRY)}")
-    for key, info in pipeline.MODEL_REGISTRY.items():
-        marker = " ← (default)" if key == pipeline.INITIAL_MODEL_KEY else ""
-        print(f"   • {key}: {info['name']}{marker}")
-
-    success = pipeline._load_pipeline(pipeline.INITIAL_MODEL_KEY)
-    if not success:
-        print("⚠️ Initial model load failed. Server is running but generation is unavailable.")
-        print("   Use POST /api/switch-model to try loading a different model.")
+    model_key: str = Field(..., min_length=1, max_length=64, description="Key model dari registry (misal: 'sd-1.5', 'dreamshaper-8')")
 
 
 # ==============================================================================
@@ -133,59 +169,41 @@ def root():
         "current_model": pipeline.current_model_key or "none",
         "model_loading": pipeline.model_loading,
         "uptime_seconds": round(time.time() - startup_time, 2),
-        "docs_url": "/docs"
+        "docs_url": "/docs" if ENABLE_DOCS else None
     }
 
 
 @app.post("/api/key")
-def generate_api_key(request: ApiKeyRequest):
-    """Menghasilkan Custom API Key baru untuk client."""
+def generate_api_key(
+    request: ApiKeyRequest,
+    api_key: str = Security(verify_api_key)
+):
+    """Menghasilkan Custom API Key baru untuk client (wajib autentikasi API Key aktif)."""
+    if len(VALID_API_KEYS) >= MAX_API_KEYS:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Batas maksimum API Key aktif ({MAX_API_KEYS}) telah tercapai."
+        )
+
     new_key = f"sk-local-{secrets.token_urlsafe(16)}"
     VALID_API_KEYS[new_key] = {
-        "device_name": request.device_name,
+        "device_name": request.device_name.strip(),
         "created_at": datetime.now().isoformat()
     }
     return {
         "success": True,
         "api_key": new_key,
-        "message": f"API Key created for {request.device_name}"
+        "message": f"API Key created for {request.device_name.strip()}"
     }
 
 
 @app.get("/api/status")
 def get_status(api_key: str = Security(verify_api_key)):
     """Cek kesehatan backend, ketersediaan GPU, status model, dan VRAM (Wajib API Key valid)."""
-    cuda_available = torch.cuda.is_available()
-
-    vram_info = {}
-    if cuda_available:
-        try:
-            allocated = torch.cuda.memory_allocated(0) / (1024 ** 3)
-            reserved = torch.cuda.memory_reserved(0) / (1024 ** 3)
-            total = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-            vram_info = {
-                "allocated_gb": round(allocated, 2),
-                "reserved_gb": round(reserved, 2),
-                "total_gb": round(total, 2),
-                "free_gb": round(total - allocated, 2),
-            }
-        except Exception:
-            pass
-
-    model_state = (
-        "loading" if pipeline.model_loading
-        else ("ready" if pipeline.pipe is not None else "unloaded")
-    )
-
+    status_data = pipeline.get_pipeline_status()
     return {
         "status": "healthy",
-        "model_status": model_state,
-        "current_model_key": pipeline.current_model_key,
-        "model_id": pipeline.current_model_id,
-        "device": "cuda" if cuda_available else "cpu",
-        "gpu_available": cuda_available,
-        "gpu_name": torch.cuda.get_device_name(0) if cuda_available else "CPU (No CUDA)",
-        "vram": vram_info,
+        **status_data,
         "active_api_keys": len(VALID_API_KEYS),
     }
 
@@ -196,18 +214,7 @@ def list_models():
     Daftar semua model yang tersedia di registry, beserta info mana yang sedang aktif.
     Endpoint ini bersifat publik (tanpa API key) agar mudah di-query.
     """
-    models: List[Dict[str, Any]] = []
-    for key, info in pipeline.MODEL_REGISTRY.items():
-        models.append({
-            "key": key,
-            "name": info["name"],
-            "description": info["description"],
-            "huggingface_id": info["id"],
-            "max_resolution": info["max_resolution"],
-            "recommended_steps": info["recommended_steps"],
-            "vram_estimate_gb": info["vram_estimate_gb"],
-            "is_active": (key == pipeline.current_model_key),
-        })
+    models = pipeline.get_registered_models()
     return {
         "models": models,
         "current_model_key": pipeline.current_model_key,
@@ -221,89 +228,33 @@ def switch_model(
     api_key: str = Security(verify_api_key),
 ):
     """
-    Hot-swap model inferensi. Pipeline lama dibersihkan dari VRAM,
-    lalu model baru dimuat dari cache (atau diunduh jika belum ada).
+    Hot-swap model inferensi melalui modul pipeline.
     """
-    requested_key = request.model_key.strip().lower()
-
-    # Validasi model key
-    if requested_key not in pipeline.MODEL_REGISTRY:
-        available = list(pipeline.MODEL_REGISTRY.keys())
+    try:
+        return pipeline.switch_model_pipeline(request.model_key)
+    except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
-                "error": f"Model key '{requested_key}' tidak ditemukan di registry.",
-                "available_models": available,
+                "error": str(e),
+                "available_models": list(pipeline.MODEL_REGISTRY.keys()),
                 "hint": "Gunakan GET /api/models untuk melihat daftar lengkap.",
             }
         )
-
-    # Cek apakah model yang diminta sudah aktif
-    if requested_key == pipeline.current_model_key and pipeline.pipe is not None:
-        model_info = pipeline.MODEL_REGISTRY[requested_key]
-        return {
-            "success": True,
-            "message": f"Model '{model_info['name']}' sudah aktif, tidak perlu reload.",
-            "model_key": requested_key,
-            "model_id": model_info["id"],
-            "was_reloaded": False,
-        }
-
-    # Cek apakah sedang loading model lain
-    if pipeline.model_loading:
+    except pipeline.PipelineBusyError as e:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Sedang dalam proses loading model lain. Tunggu hingga selesai."
+            detail=str(e)
         )
-
-    # Thread-safe model loading menggunakan lock dari modul pipeline
-    acquired = pipeline.model_load_lock.acquire(blocking=False)
-    if not acquired:
+    except MemoryError:
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Proses switch model sedang berjalan. Tunggu hingga selesai."
-        )
-
-    try:
-        t0 = time.time()
-        model_info = pipeline.MODEL_REGISTRY[requested_key]
-
-        success = pipeline._load_pipeline(requested_key)
-
-        if success:
-            elapsed = round(time.time() - t0, 2)
-
-            vram_after = {}
-            if torch.cuda.is_available():
-                allocated = torch.cuda.memory_allocated(0) / (1024 ** 3)
-                total = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-                vram_after = {
-                    "allocated_gb": round(allocated, 2),
-                    "total_gb": round(total, 2),
-                    "free_gb": round(total - allocated, 2),
-                }
-
-            return {
-                "success": True,
-                "message": f"Model berhasil diganti ke '{model_info['name']}'.",
-                "model_key": requested_key,
-                "model_id": model_info["id"],
-                "model_name": model_info["name"],
-                "was_reloaded": True,
-                "load_time_seconds": elapsed,
-                "vram_after_load": vram_after,
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "error": "Gagal memuat model yang diminta.",
+                "hint": "Periksa log konsol backend untuk detail error. "
+                        "Kemungkinan VRAM tidak cukup atau model tidak tersedia.",
             }
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail={
-                    "error": f"Gagal memuat model '{model_info['name']}'.",
-                    "hint": "Periksa log konsol backend untuk detail error. "
-                            "Kemungkinan VRAM tidak cukup atau model tidak tersedia.",
-                }
-            )
-    finally:
-        pipeline.model_load_lock.release()
+        )
 
 
 @app.post("/api/generate")
@@ -315,86 +266,54 @@ def generate_image(
     Endpoint utama inferensi gambar dengan GPU lokal.
     Mengembalikan gambar dalam format Base64 PNG beserta metrik latensi.
     """
-    if pipeline.pipe is None:
-        if pipeline.model_loading:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Model sedang dalam proses loading. Tunggu beberapa saat lalu coba lagi."
-            )
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Tidak ada model aktif. Gunakan POST /api/switch-model untuk memuat model."
-        )
-
-    # Validasi dimensi (harus kelipatan 8)
-    if request.width % 8 != 0 or request.height % 8 != 0:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Width and Height must be multiples of 8."
-        )
-
-    # Validasi resolusi terhadap batas model aktif
-    active_model_info = pipeline.MODEL_REGISTRY.get(pipeline.current_model_key, {})
-    max_res = active_model_info.get("max_resolution", 768)
-    if request.width > max_res or request.height > max_res:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Resolusi melebihi batas model aktif ({max_res}x{max_res}). "
-                   f"Kurangi ukuran gambar untuk menghindari CUDA OOM pada VRAM 4GB."
-        )
-
-    t0 = time.time()
     try:
-        # Penanganan seed
-        generator = None
-        device_str = "cuda" if torch.cuda.is_available() else "cpu"
-        if request.seed is not None and request.seed >= 0:
-            generator = torch.Generator(device_str).manual_seed(request.seed)
-
-        # Proses inferensi pada GPU menggunakan pipeline.pipe
-        with torch.inference_mode():
-            result = pipeline.pipe(
-                prompt=request.prompt,
-                negative_prompt=request.negative_prompt if request.negative_prompt else None,
-                num_inference_steps=request.steps,
-                guidance_scale=request.cfg_scale,
-                width=request.width,
-                height=request.height,
-                generator=generator
-            )
-            image = result.images[0]
+        image, metadata = pipeline.run_inference(
+            prompt=request.prompt,
+            negative_prompt=request.negative_prompt,
+            steps=request.steps,
+            cfg_scale=request.cfg_scale,
+            width=request.width,
+            height=request.height,
+            seed=request.seed,
+        )
 
         # Konversi output gambar ke Base64 PNG
         buffer = io.BytesIO()
         image.save(buffer, format="PNG")
         img_str = base64.b64encode(buffer.getvalue()).decode("utf-8")
 
-        latency = round(time.time() - t0, 3)
-        print(f"✨ [{pipeline.current_model_key}] Image generated in {latency}s "
-              f"[{request.width}x{request.height}, steps={request.steps}] on {device_str}")
-
         return JSONResponse({
             "success": True,
             "image_base64": img_str,
-            "latency_seconds": latency,
-            "device": device_str,
-            "model_key": pipeline.current_model_key,
-            "model_name": active_model_info.get("name", "Unknown"),
-            "resolution": f"{request.width}x{request.height}",
+            **metadata,
             "timestamp": datetime.now().isoformat()
         })
 
-    except torch.cuda.OutOfMemoryError:
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+    except pipeline.PipelineNotReadyError as e:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="CUDA Out of Memory! Kurangi resolusi gambar (misal 512x512) atau jumlah steps."
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(e)
         )
-    except Exception as e:
+    except pipeline.PipelineBusyError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(e)
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e)
+        )
+    except MemoryError as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Inference error: {str(e)}"
+            detail=str(e)
+        )
+    except Exception:
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Internal inference error. Check backend logs."
         )
 
 

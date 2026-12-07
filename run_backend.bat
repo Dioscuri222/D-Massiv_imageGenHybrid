@@ -14,7 +14,7 @@ set "HF_HUB_CACHE=%~dp0modelAI"
 set "DIFFUSERS_CACHE=%~dp0modelAI"
 set "HF_HUB_DISABLE_SYMLINKS_WARNING=1"
 if "%PORT%"=="" set PORT=8000
-if "%LOCAL_API_KEY%"=="" set LOCAL_API_KEY=HybridCloud
+REM Set LOCAL_API_KEY di environment jika ingin menggunakan kunci kustom; jika kosong akan digenerate acak saat startup.
 
 if not exist "%HF_HOME%" mkdir "%HF_HOME%"
 
@@ -58,7 +58,7 @@ if not errorlevel 1 (
 echo ============================================================
 echo    HYBRID IMAGE GENERATION - LOCAL GPU BACKEND
 echo    RTX 2050 4GB VRAM - Model Selector
-echo    Password API Key: HybridCloud
+echo    API Key: dari LOCAL_API_KEY (atau auto-generated saat startup)
 echo ============================================================
 echo.
 echo  Pilih model yang ingin digunakan:
@@ -117,7 +117,11 @@ if not defined MODEL_KEY (
 echo.
 echo  ^>^> Model terpilih: %MODEL_NAME% [%MODEL_KEY%]
 echo  ^>^> Semua file model disimpan di: %HF_HOME%
-echo  ^>^> Default API Key: %LOCAL_API_KEY%
+if "%LOCAL_API_KEY%"=="" (
+    echo  ^>^> API Key: akan digenerate otomatis oleh server saat startup
+) else (
+    echo  ^>^> API Key: menggunakan environment LOCAL_API_KEY
+)
 echo  ^>^> Memulai server di http://0.0.0.0:%PORT% ...
 echo.
 

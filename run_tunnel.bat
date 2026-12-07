@@ -5,13 +5,16 @@ title Cloudflare Secure Tunnel - Hybrid Image Generation
 cd /d "%~dp0"
 
 if "%PORT%"=="" set PORT=8000
-if "%LOCAL_API_KEY%"=="" set LOCAL_API_KEY=HybridCloud
 
 echo ========================================================
 echo   Starting Cloudflare Tunnel to Local Backend (Port %PORT%)
 echo ========================================================
 echo   Local Target : http://127.0.0.1:%PORT%
-echo   API Key      : %LOCAL_API_KEY%
+if "%LOCAL_API_KEY%"=="" (
+    echo   API Key      : Lihat terminal Backend (auto-generated)
+) else (
+    echo   API Key      : [dari environment LOCAL_API_KEY]
+)
 echo ========================================================
 echo Tunggu beberapa detik sampai muncul URL publik:
 echo misal: https://xxxx-xxxx-xxxx.trycloudflare.com
