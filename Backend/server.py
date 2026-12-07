@@ -48,9 +48,10 @@ ALLOWED_ORIGINS = [
     for origin in os.getenv("ALLOWED_ORIGINS", _default_origins).split(",")
     if origin.strip() and origin.strip() != "*"
 ]
+# Dukungan untuk *.vercel.app
 ALLOWED_ORIGIN_REGEX = os.getenv(
     "ALLOWED_ORIGIN_REGEX",
-    r"^https://[a-zA-Z0-9-]+\.hf\.space$"
+    r"^https://[a-zA-Z0-9-]+\.(hf\.space|vercel\.app)$"
 )
 
 # Registered API Keys store
