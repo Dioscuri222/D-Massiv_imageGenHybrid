@@ -4,7 +4,7 @@ Proyek implementasi arsitektur **Hybrid Cloud-to-Local Hardware** untuk Text-to-
 
 Arsitektur ini memisahkan **antarmuka web publik (Frontend)** yang di-deploy secara ringan di **Hugging Face Spaces** dengan **mesin inferensi (Backend)** yang dieksekusi di workstation **GPU Local**. Komunikasi antar-node diamankan melalui **Secure Tunneling (Cloudflare Tunnel / Ngrok)** dan autentikasi berbasis **Custom API Key**.
 
----
+--- 
 
 ## 🏗️ Diagram Arsitektur
 
